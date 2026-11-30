@@ -1,4 +1,4 @@
-"""Decoder-only causal language models (Llama, Qwen2, Qwen3, Qwen3-MoE).
+"""Decoder-only causal language models (Llama, Qwen, Mistral, Gemma 3).
 
 Example:
     >>> import jax.numpy as jnp
@@ -27,13 +27,43 @@ from eqx_zoo.layers import (
     Attention,
     Cache,
     GatedDeltaNet,
+    GeGLU,
     KVCache,
     RMSNorm,
     SparseMoE,
     SwiGLU,
     causal_mask,
+    scale_embedding,
 )
 from eqx_zoo.models.causal_lm.config import CHECKPOINT_LAYOUTS, TEXT_ONLY_ARCHITECTURES, Config
+
+
+def attention_masks(
+    config: Config,
+    query_slots: Int[Array, " seq"],
+    key_slots: Int[Array, " keys"],
+    key_valid: Bool[Array, " keys"] | None = None,
+) -> tuple[Bool[Array, "seq keys"], Bool[Array, "seq keys"] | None]:
+    """The attention masks a decoder's layers need.
+
+    Args:
+        config: Model hyperparameters.
+        query_slots: Slot of each query token.
+        key_slots: Slot of each key.
+        key_valid: Optional; keys marked `False`, e.g. padding, are masked out.
+
+    Returns:
+        The mask for most layers, and the mask for `"sliding_attention"` layers, or `None`
+        when there are none. A model with a window on every layer, such as Mistral, has it
+        in the first mask. A model that mixes sliding-window and full attention, such as
+        Gemma 3, has full causal attention in the first and the windowed mask in the second.
+    """
+    if "sliding_attention" in config.layer_types:
+        return (
+            causal_mask(query_slots, key_slots, key_valid),
+            causal_mask(query_slots, key_slots, key_valid, window=config.sliding_window),
+        )
+    return causal_mask(query_slots, key_slots, key_valid, window=config.sliding_window), None
 
 
 class DecoderLayer(eqx.Module):
@@ -42,19 +72,31 @@ class DecoderLayer(eqx.Module):
     The token mixer is attention, or Gated DeltaNet linear attention in hybrid models such as
     Qwen3.5; the other is `None`, so parameter names match the checkpoint's.
 
+    With `Config.sandwich_norm` (Gemma 3) each sub-block's output is also normalised before
+    its residual connection, and the MLP is normalised on its input by a norm of its own:
+    `x + post_attention_layernorm(attn(input_layernorm(x)))`, then
+    `h + post_feedforward_layernorm(mlp(pre_feedforward_layernorm(h)))`. There
+    `post_attention_layernorm` acts on the attention output, where in the other models it is the
+    norm applied before the MLP.
+
     Attributes:
         input_layernorm: Norm applied before the token mixer.
         self_attn: Grouped-query attention, or `None` in a Gated DeltaNet layer.
         linear_attn: Gated DeltaNet, or `None` in an attention layer.
-        post_attention_layernorm: Norm applied before the MLP (named as in Hugging Face).
-        mlp: Feed-forward block: a SwiGLU, or a sparse mixture of SwiGLU experts.
+        post_attention_layernorm: Norm applied before the MLP (named as in Hugging Face), or
+            after the token mixer with sandwich norms.
+        mlp: Feed-forward block: a SwiGLU or GeGLU, or a sparse mixture of SwiGLU experts.
+        pre_feedforward_layernorm: Norm applied before the MLP, with sandwich norms; else `None`.
+        post_feedforward_layernorm: Norm applied after the MLP, with sandwich norms; else `None`.
     """
 
     input_layernorm: RMSNorm
     self_attn: Attention | None
     linear_attn: GatedDeltaNet | None
     post_attention_layernorm: RMSNorm
-    mlp: SwiGLU | SparseMoE
+    mlp: SwiGLU | GeGLU | SparseMoE
+    pre_feedforward_layernorm: RMSNorm | None
+    post_feedforward_layernorm: RMSNorm | None
 
     def __init__(
         self,
@@ -62,6 +104,7 @@ class DecoderLayer(eqx.Module):
         *,
         moe: bool = False,
         linear_attention: bool = False,
+        sliding: bool = False,
         key: PRNGKeyArray,
         dtype: DTypeLike = jnp.float32,
     ):
@@ -71,6 +114,8 @@ class DecoderLayer(eqx.Module):
             config: Model hyperparameters.
             moe: Whether the feed-forward block is a mixture of experts.
             linear_attention: Whether the token mixer is Gated DeltaNet rather than attention.
+            sliding: Whether this is a sliding-window attention layer, which uses the local
+                RoPE base when the model has one (Gemma 3).
             key: PRNG key for parameter initialisation.
             dtype: Parameter dtype.
         """
@@ -99,7 +144,9 @@ class DecoderLayer(eqx.Module):
                 num_heads=config.num_attention_heads,
                 num_kv_heads=config.num_key_value_heads,
                 head_dim=config.head_dim,
-                rope_theta=config.rope_theta,
+                rope_theta=config.rope_local_theta
+                if sliding and config.rope_local_theta is not None
+                else config.rope_theta,
                 rope_scaling=config.rope_scaling,
                 eps=eps,
                 qkv_bias=config.attention_bias,
@@ -107,6 +154,9 @@ class DecoderLayer(eqx.Module):
                 rotary_dim=config.rotary_dim,
                 output_gate=config.attn_output_gate,
                 zero_centered_norm=zero_centered,
+                scale=None
+                if config.query_pre_attn_scalar is None
+                else config.query_pre_attn_scalar**-0.5,
                 key=attn_key,
                 dtype=dtype,
             )
@@ -124,9 +174,14 @@ class DecoderLayer(eqx.Module):
                 dtype=dtype,
             )
         else:
-            self.mlp = SwiGLU(
-                config.hidden_size, config.intermediate_size, key=mlp_key, dtype=dtype
-            )
+            gated = GeGLU if config.hidden_act == "gelu_pytorch_tanh" else SwiGLU
+            self.mlp = gated(config.hidden_size, config.intermediate_size, key=mlp_key, dtype=dtype)
+        # Norms only the sandwich arrangement has don't exist, as parameters, in other models.
+        sandwich = lambda: RMSNorm(  # noqa: E731
+            config.hidden_size, eps=eps, dtype=dtype, zero_centered=zero_centered
+        )
+        self.pre_feedforward_layernorm = sandwich() if config.sandwich_norm else None
+        self.post_feedforward_layernorm = sandwich() if config.sandwich_norm else None
 
     def __call__(
         self,
@@ -156,10 +211,16 @@ class DecoderLayer(eqx.Module):
             mixed, cache = self.linear_attn(h, cache, valid)
         else:
             mixed, cache = self.self_attn(h, positions, mask, cache, cache_index)
-        x = x + mixed
-        h = self.post_attention_layernorm(x)
-        # A SwiGLU acts on one token, so it is vmapped; the MoE routes the whole sequence.
+        if self.pre_feedforward_layernorm is None or self.post_feedforward_layernorm is None:
+            x = x + mixed
+            h = self.post_attention_layernorm(x)
+        else:
+            x = x + self.post_attention_layernorm(mixed)
+            h = self.pre_feedforward_layernorm(x)
+        # A gated MLP acts on one token, so it is vmapped; the MoE routes the whole sequence.
         out = self.mlp(h) if isinstance(self.mlp, SparseMoE) else jax.vmap(self.mlp)(h)
+        if self.post_feedforward_layernorm is not None:
+            out = self.post_feedforward_layernorm(out)
         return x + out, cache
 
 
@@ -171,12 +232,17 @@ class DecoderModel(eqx.Module):
         layers: Decoder layers, applied in order.
         norm: Final RMSNorm.
         pad_token_id: Id of the padding token, whose embedding is never trained, or `None`.
+        scale_embeddings: Whether embeddings are multiplied by `sqrt(hidden_size)` (Gemma 3).
+        sliding_layers: Whether each layer is a sliding-window attention layer in a model that
+            mixes them with full attention; those layers take the sliding mask.
     """
 
     embed_tokens: eqx.nn.Embedding
     layers: list[DecoderLayer]
     norm: RMSNorm
     pad_token_id: int | None = eqx.field(static=True)
+    scale_embeddings: bool = eqx.field(static=True)
+    sliding_layers: tuple[bool, ...] = eqx.field(static=True)
 
     def __init__(self, config: Config, *, key: PRNGKeyArray, dtype: DTypeLike = jnp.float32):
         """Create a randomly initialised decoder stack.
@@ -191,11 +257,13 @@ class DecoderModel(eqx.Module):
             config.vocab_size, config.hidden_size, key=embed_key, dtype=dtype
         )
         layer_types = config.layer_types or ("full_attention",) * config.num_hidden_layers
+        self.sliding_layers = tuple(kind == "sliding_attention" for kind in layer_types)
         self.layers = [
             DecoderLayer(
                 config,
                 moe=i in config.moe_layers,
                 linear_attention=layer_types[i] == "linear_attention",
+                sliding=self.sliding_layers[i],
                 key=k,
                 dtype=dtype,
             )
@@ -208,6 +276,7 @@ class DecoderModel(eqx.Module):
             zero_centered=config.zero_centered_norm,
         )
         self.pad_token_id = config.pad_token_id
+        self.scale_embeddings = config.scale_embeddings
 
     def __call__(
         self,
@@ -217,16 +286,23 @@ class DecoderModel(eqx.Module):
         caches: list | None = None,
         cache_index: Int[Array, ""] | None = None,
         valid: Bool[Array, " seq"] | None = None,
+        sliding_mask: Bool[Array, "seq keys"] | None = None,
     ) -> tuple[Float[Array, "seq dim"], list | None]:
         """Compute final hidden states.
 
         Args:
             input_ids: Token ids.
             positions: Position of each token, used for the rotary embedding.
-            mask: Attention mask; see `Attention`.
+            mask: Attention mask; see `Attention`. Used by every layer except sliding-window
+                ones in a model that has both kinds (see `attention_masks`).
             caches: One key/value cache per layer, or `None`.
             cache_index: Cache slot for the first token; required with caches.
             valid: True for real tokens, passed to Gated DeltaNet layers. Defaults to all real.
+            sliding_mask: Attention mask of the sliding-window layers of a model that mixes
+                them with full-attention layers; required for such a model.
+
+        Raises:
+            ValueError: If the model has sliding-window layers and no `sliding_mask` is given.
 
         Returns:
             Normalised hidden states for each token, and the updated caches (or `None`).
@@ -237,14 +313,19 @@ class DecoderModel(eqx.Module):
             # never trained through the lookup, so no gradient reaches it from here.
             is_pad = (input_ids == self.pad_token_id)[:, None]
             x = jnp.where(is_pad, jax.lax.stop_gradient(x), x)
+        if self.scale_embeddings:
+            x = scale_embedding(x)
+        if any(self.sliding_layers) and sliding_mask is None:
+            raise ValueError("this model has sliding-window layers: pass a sliding_mask")
+        masks = [sliding_mask if sliding else mask for sliding in self.sliding_layers]
         if caches is None:
-            for layer in self.layers:
-                x, _ = layer(x, positions, mask, valid=valid)
+            for layer, layer_mask in zip(self.layers, masks, strict=True):
+                x, _ = layer(x, positions, layer_mask, valid=valid)
             return self.norm(x), None
 
         new_caches = []
-        for layer, cache in zip(self.layers, caches, strict=True):
-            x, cache = layer(x, positions, mask, cache, cache_index, valid)
+        for layer, layer_mask, cache in zip(self.layers, masks, caches, strict=True):
+            x, cache = layer(x, positions, layer_mask, cache, cache_index, valid)
             new_caches.append(cache)
         return self.norm(x), new_caches
 
@@ -324,20 +405,25 @@ class CausalLM(eqx.Module):
         if cache is None:
             slots = jnp.arange(seq)
             positions = jnp.maximum(jnp.cumsum(valid) - 1, 0)
-            mask = causal_mask(slots, slots, valid, window=self.config.sliding_window)
-            hidden, layer_caches = self.model(input_ids, positions, mask, valid=valid)
+            mask, sliding_mask = attention_masks(self.config, slots, slots, valid)
+            hidden, layer_caches = self.model(
+                input_ids, positions, mask, valid=valid, sliding_mask=sliding_mask
+            )
         else:
             slots = cache.length + jnp.arange(seq)
             positions = jnp.maximum(cache.valid.sum() + jnp.cumsum(valid) - 1, 0)
             key_valid = jax.lax.dynamic_update_slice(cache.valid, valid, (cache.length,))
-            mask = causal_mask(
-                slots,
-                jnp.arange(key_valid.shape[0]),
-                key_valid,
-                window=self.config.sliding_window,
+            mask, sliding_mask = attention_masks(
+                self.config, slots, jnp.arange(key_valid.shape[0]), key_valid
             )
             hidden, layer_caches = self.model(
-                input_ids, positions, mask, cache.layers, cache_index=cache.length, valid=valid
+                input_ids,
+                positions,
+                mask,
+                cache.layers,
+                cache_index=cache.length,
+                valid=valid,
+                sliding_mask=sliding_mask,
             )
 
         if last_only:
