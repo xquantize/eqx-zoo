@@ -19,7 +19,8 @@ from eqx_zoo.layers.delta_net import (
     chunked_gated_delta_rule,
     gated_delta_rule,
 )
-from eqx_zoo.layers.mlp import SwiGLU
+from eqx_zoo.layers.embedding import scale_embedding
+from eqx_zoo.layers.mlp import GeGLU, SwiGLU
 from eqx_zoo.layers.moe import SparseMoE
 from eqx_zoo.layers.norm import LayerNorm, RMSNorm
 from eqx_zoo.layers.pooling import cls_pool, l2_normalize, last_token_pool, mean_pool
@@ -28,6 +29,7 @@ from eqx_zoo.layers.rope import Llama3RopeScaling, apply_rope, rope_cos_sin, rop
 __all__ = [
     "Attention",
     "Cache",
+    "GeGLU",
     "KVCache",
     "LayerNorm",
     "Llama3RopeScaling",
@@ -43,6 +45,7 @@ __all__ = [
     "mean_pool",
     "rope_cos_sin",
     "rope_inv_freq",
+    "scale_embedding",
     "DeltaNetState",
     "GatedDeltaNet",
     "RMSNormGated",
