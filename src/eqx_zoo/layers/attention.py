@@ -112,6 +112,7 @@ def dot_product_attention(
     mask: Bool[Array, "q k"],
     *,
     softmax_dtype: DTypeLike = jnp.float32,
+    scale: float | None = None,
 ) -> Float[Array, "q heads head_dim"]:
     """Scaled dot-product attention with a boolean mask, the softmax computed in float32.
 
@@ -122,11 +123,13 @@ def dot_product_attention(
         mask: `True` where a query may attend to a key.
         softmax_dtype: Dtype of the softmax. Decoders' references compute it in float32
             whatever the input dtype; encoders' use the input dtype, at least float32.
+        scale: Factor applied to the query-key scores; `head_dim ** -0.5` by default.
 
     Returns:
         The attention output for each query.
     """
-    scores = jnp.einsum("qhd,khd->hqk", q, k) * q.shape[-1] ** -0.5
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    scores = jnp.einsum("qhd,khd->hqk", q, k) * scale
     scores = jnp.where(mask[None], scores, jnp.finfo(scores.dtype).min)
     probs = jax.nn.softmax(scores.astype(softmax_dtype), axis=-1).astype(v.dtype)
     return jnp.einsum("hqk,khd->qhd", probs, v)
@@ -153,6 +156,7 @@ class Attention(eqx.Module):
         rotary_dim: Number of leading dimensions of each head that RoPE rotates.
         output_gate: Whether `q_proj` also produces a gate, applied to the attention output
             through a sigmoid (Qwen3.5).
+        scale: Factor applied to the query-key scores, or `None` for `head_dim ** -0.5`.
     """
 
     q_proj: eqx.nn.Linear
@@ -168,6 +172,7 @@ class Attention(eqx.Module):
     rope_scaling: Llama3RopeScaling | None = eqx.field(static=True)
     rotary_dim: int = eqx.field(static=True)
     output_gate: bool = eqx.field(static=True)
+    scale: float | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -184,6 +189,7 @@ class Attention(eqx.Module):
         rotary_dim: int | None = None,
         output_gate: bool = False,
         zero_centered_norm: bool = False,
+        scale: float | None = None,
         key: PRNGKeyArray,
         dtype: DTypeLike = jnp.float32,
     ):
@@ -202,6 +208,8 @@ class Attention(eqx.Module):
             rotary_dim: Leading dimensions of each head to rotate; all of them by default.
             output_gate: Whether `q_proj` also produces a per-head output gate (Qwen3.5).
             zero_centered_norm: Whether the query/key norms are zero-centred (Qwen3.5).
+            scale: Factor applied to the query-key scores, e.g. `query_pre_attn_scalar ** -0.5`
+                in Gemma 3; `head_dim ** -0.5` by default.
             key: PRNG key for parameter initialisation.
             dtype: Parameter dtype.
 
@@ -228,6 +236,7 @@ class Attention(eqx.Module):
         self.rope_scaling = rope_scaling
         self.rotary_dim = head_dim if rotary_dim is None else rotary_dim
         self.output_gate = output_gate
+        self.scale = scale
 
     def __call__(
         self,
@@ -283,7 +292,9 @@ class Attention(eqx.Module):
         k = jnp.repeat(k, groups, axis=1)
         v = jnp.repeat(v, groups, axis=1)
 
-        out = dot_product_attention(q, k, v, mask).reshape(seq, self.num_heads * self.head_dim)
+        out = dot_product_attention(q, k, v, mask, scale=self.scale).reshape(
+            seq, self.num_heads * self.head_dim
+        )
         if self.output_gate:
             out = out * jax.nn.sigmoid(gate)
         return jax.vmap(self.o_proj)(out), cache
