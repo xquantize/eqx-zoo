@@ -76,7 +76,15 @@ def capture_model(model, input_ids) -> dict[str, np.ndarray]:
     l0 = layers[0]
     # Layer 0's blocks, for block-level tests. Its token mixer is attention or, in hybrid
     # models such as Qwen3.5, Gated DeltaNet.
-    for name in ("input_layernorm", "self_attn", "linear_attn", "post_attention_layernorm", "mlp"):
+    for name in (
+        "input_layernorm",
+        "self_attn",
+        "linear_attn",
+        "post_attention_layernorm",
+        "pre_feedforward_layernorm",  # Gemma 3's, with the sandwich norms
+        "post_feedforward_layernorm",
+        "mlp",
+    ):
         if hasattr(l0, name):
             record(getattr(l0, name), f"layer0.{name}")
     attention = getattr(l0, "self_attn", None)
