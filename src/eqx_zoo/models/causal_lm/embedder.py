@@ -24,9 +24,8 @@ from eqx_zoo._loading import (
     save_safetensors,
 )
 from eqx_zoo._sentence_transformers import load_pipeline, pool, write_files
-from eqx_zoo.layers import causal_mask
 from eqx_zoo.models.causal_lm.config import Config
-from eqx_zoo.models.causal_lm.model import DecoderModel
+from eqx_zoo.models.causal_lm.model import DecoderModel, attention_masks
 
 
 class DecoderEmbedder(eqx.Module):
@@ -104,11 +103,8 @@ class DecoderEmbedder(eqx.Module):
         valid = jnp.ones(seq, dtype=bool) if attention_mask is None else attention_mask.astype(bool)
         slots = jnp.arange(seq)
         positions = jnp.maximum(jnp.cumsum(valid) - 1, 0)
-        hidden, _ = self.model(
-            input_ids,
-            positions,
-            causal_mask(slots, slots, valid, window=self.config.sliding_window),
-        )
+        mask, sliding_mask = attention_masks(self.config, slots, slots, valid)
+        hidden, _ = self.model(input_ids, positions, mask, sliding_mask=sliding_mask)
         return hidden
 
     def embed(
