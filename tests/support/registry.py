@@ -76,6 +76,21 @@ TINY_MODELS = {
     "tiny-mistral": ("MistralConfig", {"sliding_window": None, "tie_word_embeddings": False}),
     # Mistral with a 4-token sliding window, shorter than the prompt, so it takes effect.
     "tiny-mistral-window": ("MistralConfig", {"sliding_window": 4, "tie_word_embeddings": False}),
+    # Gemma 3: sandwich norms, GELU, a scaled embedding, an attention scale (48) that isn't
+    # head_dim (32), and a 4-token window on layers 0, 1, 3 and 4 with a local RoPE base, while
+    # layers 2 and 5 are full attention with the global base. The pattern is given as
+    # `sliding_window_pattern`, not `layer_types`, which transformers 4.51.3 ignores.
+    "tiny-gemma3": (
+        "Gemma3TextConfig",
+        {
+            "num_hidden_layers": 6,
+            "sliding_window_pattern": 3,
+            "sliding_window": 4,
+            "head_dim": 32,
+            "query_pre_attn_scalar": 48,
+            "tie_word_embeddings": True,
+        },
+    ),
     # GPT-2: learned positions, LayerNorm, fused Conv1D projections, tied output head.
     "tiny-gpt2": ("GPT2Config", {}),
     # GPT-NeoX: fused per-head-interleaved qkv, LayerNorm, GELU MLP, untied output head; a
