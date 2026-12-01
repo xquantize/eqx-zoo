@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from support.reference import capture, capture_long_decisions
+from support.reference import capture, capture_long_decisions, capture_window
 from support.registry import ALL_CHECKPOINTS, CHECKPOINTS
 
 # Request the most accurate float32 matrix multiplications. On accelerators, JAX's default
@@ -98,7 +98,11 @@ def get_reference(cached_reference):
     """Return a loader for a causal LM checkpoint's reference activations."""
     return lambda name: cached_reference(
         name,
-        lambda: {**capture(CHECKPOINTS[name]), **capture_long_decisions(CHECKPOINTS[name])},
+        lambda: {
+            **capture(CHECKPOINTS[name]),
+            **capture_long_decisions(CHECKPOINTS[name]),
+            **capture_window(CHECKPOINTS[name]),
+        },
     )
 
 
