@@ -11,6 +11,28 @@ from eqx_zoo.models.gpt_neox import GPTNeoX
 
 TOL = dict(rtol=1e-3, atol=1e-3)
 
+# Each layer's absolute tolerance is at least 1e-3, and at least this fraction of the layer's
+# largest reference magnitude. float32 can't represent a vector's small entries more finely than
+# its large ones' rounding: Gemma 3 1B's residual stream reaches about 9.8e4, where float32 values
+# are 7.8e-3 apart, so an absolute 1e-3 fails on rounding alone, for entries of a few tenths in the
+# same vector. Measured on gemma-3-1b-pt, our error is at most 4.4e-7 of a layer's largest
+# magnitude, and Transformers' own `sdpa` attention differs from its `eager` attention by at most
+# 1.7e-7: 1e-6 is 2.3 times our worst error there, and 6 times that yardstick. It is not a bound
+# on every model's error: Qwen3-0.6B's is 1.35e-6 of its layer maximum at one layer (1,451), a
+# little above 1e-6, and passes because the relative term `rtol` covers its large entries (the
+# worst error is 0.044 of the tolerance). A layer whose largest magnitude is under 1,000 keeps the
+# absolute 1e-3. One whose magnitude exceeds 1,000 (GPT-2, Qwen2.5, Qwen3, SmolLM2 and Gemma 3) has
+# a larger absolute tolerance, by design: that is where float32 rounding of the large entries
+# exceeds 1e-3.
+LAYER_ATOL_FRACTION = 1e-6
+
+
+def layer_tol(expected: np.ndarray) -> dict[str, float]:
+    """Tolerances for a layer's output: `TOL`, with the absolute one scaled to a large stream."""
+    return dict(
+        rtol=TOL["rtol"], atol=max(TOL["atol"], LAYER_ATOL_FRACTION * np.abs(expected).max())
+    )
+
 
 def test_layer_by_layer(case):
     model, ref = case.model, case.reference
@@ -26,7 +48,10 @@ def test_layer_by_layer(case):
         for i, block in enumerate(model.h):
             x, _ = block(x, mask)
             np.testing.assert_allclose(
-                x, ref[f"layer{i}"], **TOL, err_msg=f"{case.name}: layer {i}"
+                x,
+                ref[f"layer{i}"],
+                **layer_tol(ref[f"layer{i}"]),
+                err_msg=f"{case.name}: layer {i}",
             )
         np.testing.assert_allclose(model.ln_f(x), ref["final_norm"], **TOL)
         return
@@ -55,7 +80,9 @@ def test_layer_by_layer(case):
     for i, layer in enumerate(layers):
         sliding = bool(layer_types) and layer_types[i] == "sliding_attention"
         x, _ = layer(x, positions, sliding_mask if sliding else mask)
-        np.testing.assert_allclose(x, ref[f"layer{i}"], **TOL, err_msg=f"{case.name}: layer {i}")
+        np.testing.assert_allclose(
+            x, ref[f"layer{i}"], **layer_tol(ref[f"layer{i}"]), err_msg=f"{case.name}: layer {i}"
+        )
 
     np.testing.assert_allclose(norm(x), ref["final_norm"], **TOL)
 
