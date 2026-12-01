@@ -404,6 +404,63 @@ def capture_long_decisions(repo_id: str) -> dict[str, np.ndarray]:
     }
 
 
+# How far beyond a sliding window the input for `capture_window` runs.
+WINDOW_MARGIN = 200
+
+
+def capture_window(repo_id: str) -> dict[str, np.ndarray]:
+    """Float32 outputs on an input longer than the model's sliding window, if it has one.
+
+    Sliding-window attention only changes anything for inputs longer than its window, which no
+    other reference input is for Gemma 3's 512 tokens. Returns nothing for a model without a
+    window shorter than its context (nano-mistral's window exceeds it), and otherwise the
+    final norm's output at every position, which is small, and the logits at a few positions
+    on both sides of the window (the full logits of a large vocabulary would be hundreds of
+    megabytes): `window_positions` and their `window_logits`.
+    """
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    config = AutoConfig.from_pretrained(repo_id)
+    config = getattr(config, "text_config", config)
+    window = getattr(config, "sliding_window", None)
+    layer_types = getattr(config, "layer_types", None) or []
+    if (
+        window is None
+        or "sliding_attention" not in layer_types
+        or window >= config.max_position_embeddings
+    ):
+        return {}
+
+    length = window + WINDOW_MARGIN
+    tok = AutoTokenizer.from_pretrained(repo_id)
+    ids = tok(" ".join([LONG_TEXT] * (length // 200 + 1))).input_ids
+    assert len(ids) >= length, f"window input has only {len(ids)} tokens"
+    x = torch.tensor([ids[:length]])
+    # Before the window (a few positions in, and its last position), at its edge, beyond it,
+    # and the last position.
+    positions = torch.tensor([100, window - 1, window, window + WINDOW_MARGIN // 2, length - 1])
+
+    model = AutoModelForCausalLM.from_pretrained(
+        repo_id, dtype=torch.float32, attn_implementation="eager"
+    )
+    model = model.float().eval()
+    hidden = {}
+    final_norm = decoder_parts(model)[2]
+    handle = final_norm.register_forward_hook(
+        lambda module, args, output: hidden.update(h=output[0].detach().float().numpy())
+    )
+    with torch.no_grad():
+        logits = model(x, logits_to_keep=positions).logits[0]
+    handle.remove()
+    return {
+        "window_input_ids": x[0].numpy(),
+        "window_hidden": hidden["h"],
+        "window_positions": positions.numpy(),
+        "window_logits": logits.float().numpy(),
+    }
+
+
 def capture_gradients(model, input_ids) -> dict[str, np.ndarray]:
     """Gradients of the mean next-token cross-entropy, as `grad.<parameter name>`.
 
