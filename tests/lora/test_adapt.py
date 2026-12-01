@@ -290,6 +290,11 @@ def test_qwen35_is_refused(checkpoint):
         adapted(checkpoint, "tiny-qwen35")
 
 
+def test_gemma3_is_refused(checkpoint):
+    with pytest.raises(NotImplementedError, match="Gemma3ForCausalLM.*not supported yet"):
+        adapted(checkpoint, "tiny-gemma3")
+
+
 def test_other_model_types_are_refused(tmp_path):
     build_encoder("tiny-bert", tmp_path)
     encoder = Encoder.from_pretrained(tmp_path)
