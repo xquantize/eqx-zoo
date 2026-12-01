@@ -10,6 +10,11 @@ CHECKPOINTS = {
     "llama-3.2-1b": "unsloth/Llama-3.2-1B",
     "minimind-3-moe": "jingyaogong/minimind-3-moe",
     "nano-mistral": "crumb/nano-mistral",  # Mistral; its sliding window exceeds its context
+    # Gemma 3 (text): sandwich norms, GELU, a scaled embedding, and sliding-window attention
+    # (512 tokens) in five of every six layers, with a local RoPE base. Gated: the licence must
+    # be accepted on the Hugging Face account whose token (HF_TOKEN) downloads it.
+    "gemma-3-270m": "google/gemma-3-270m",
+    "gemma-3-1b-pt": "google/gemma-3-1b-pt",  # 26 layers; its config has no layer types
     "gpt2": "openai-community/gpt2",  # GPT-2 small (124M)
     "pythia-160m": "EleutherAI/pythia-160m",  # GPT-NeoX; parallel residual, partial rotary
 }
