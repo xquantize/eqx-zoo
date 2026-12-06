@@ -262,6 +262,7 @@ def test_one_adapted_layer_is_enough_to_refuse(checkpoint, tmp_path, name):
     target = {
         "tiny-llama": ["model.layers.0.self_attn.q_proj"],
         "tiny-qwen2": ["model.layers.1.mlp.up_proj"],
+        "tiny-gemma3": ["model.layers.1.mlp.up_proj"],
         "tiny-gpt2": ["transformer.h.1.mlp.c_fc"],
         "tiny-gpt-neox": ["gpt_neox.layers.1.attention.dense"],
     }[name]

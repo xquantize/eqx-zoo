@@ -129,7 +129,7 @@ def _check_model(model) -> None:
 
     Raises:
         NotImplementedError: If the model is not a `CausalLM`, `GPT2` or `GPTNeoX`, or is a
-            Gemma 3, Qwen3.5 or mixture-of-experts model.
+            Qwen3.5 or mixture-of-experts model.
         ValueError: If the model already has an adapter.
     """
     if type(model) not in _OUTPUT_HEADS:
@@ -140,13 +140,6 @@ def _check_model(model) -> None:
         raise NotImplementedError(
             f"adapters for {model.config.architecture} are not supported yet: its checkpoints "
             "name the language model's modules with another prefix"
-        )
-    if isinstance(model, CausalLM) and model.config.architecture.startswith("Gemma3"):
-        raise NotImplementedError(
-            f"adapters for {model.config.architecture} are not supported yet: in float32 they "
-            "match PEFT, but merged bfloat16 logits differ from PEFT's by more than the "
-            "tolerances measured on the other models, because Gemma 3's own bfloat16 logits "
-            "are several times noisier, so bfloat16 adapters are unverified"
         )
     if any(isinstance(module, SparseMoE) for _, module in _named_modules(model)):
         raise NotImplementedError(
@@ -237,7 +230,7 @@ def add_adapter(
 
     Raises:
         NotImplementedError: If `dropout > 0` (training dropout needs a PRNG key in every
-            forward pass), the model is not one of the supported classes, is a Gemma 3,
+            forward pass), the model is not one of the supported classes, is a
             Qwen3.5 or mixture-of-experts model, or a target is an embedding.
         ValueError: If the model already has an adapter, `r` is not positive, `target_modules`
             matches no layer, or it matches a module that is not a linear layer.
