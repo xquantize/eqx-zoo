@@ -398,7 +398,6 @@ def test_loading_refuses_what_adding_refuses(checkpoint, llama_adapter):
         load_adapter(adapted_model, llama_adapter)
     for name, message in [
         ("tiny-qwen35", "Qwen3_5.*prefix"),
-        ("tiny-gemma3", "Gemma3ForCausalLM.*not supported yet"),
         ("tiny-qwen3-moe", "mixture-of-experts"),
     ]:
         with pytest.raises(NotImplementedError, match=message):

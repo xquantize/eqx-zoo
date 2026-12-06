@@ -43,6 +43,11 @@ TARGETS = {
         "regex": r"gpt_neox\.layers\.1\.mlp\.dense_.*",  # not `mlp.act`
         "full-name": ["gpt_neox.layers.1.attention.dense"],
     },
+    "tiny-gemma3": {  # Llama-style projections, with extra norms between them
+        "list": ["q_proj", "down_proj"],
+        "regex": r"model\.layers\.[0-9]+\.mlp\.(gate|up)_proj",
+        "full-name": ["model.layers.2.self_attn.o_proj"],
+    },
 }
 CASES = [
     pytest.param(name, target, id=f"{name}-{kind}")
@@ -102,6 +107,7 @@ def test_a_regex_must_match_the_whole_name(checkpoint, name):
     target = {
         "tiny-llama": r"model\.layers\.0\.self_attn\.[qk]_pro",
         "tiny-qwen2": r"model\.layers\.0\.self_attn\.[qk]_pro",
+        "tiny-gemma3": r"model\.layers\.0\.self_attn\.[qk]_pro",
         "tiny-gpt2": r"transformer\.h\.0\.attn\.c_att",
         "tiny-gpt-neox": r"gpt_neox\.layers\.0\.attention\.query_key_valu",
     }[name]
@@ -288,11 +294,6 @@ def test_invalid_rank_is_refused(checkpoint):
 def test_qwen35_is_refused(checkpoint):
     with pytest.raises(NotImplementedError, match="Qwen3_5.*prefix"):
         adapted(checkpoint, "tiny-qwen35")
-
-
-def test_gemma3_is_refused(checkpoint):
-    with pytest.raises(NotImplementedError, match="Gemma3ForCausalLM.*not supported yet"):
-        adapted(checkpoint, "tiny-gemma3")
 
 
 def test_other_model_types_are_refused(tmp_path):

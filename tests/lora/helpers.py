@@ -9,7 +9,7 @@ from support.tiny import PROMPT_IDS
 from eqx_zoo.lora import add_adapter
 from eqx_zoo.lora.adapt import adapter_layers
 
-MODELS = ["tiny-llama", "tiny-qwen2", "tiny-gpt2", "tiny-gpt-neox"]
+MODELS = ["tiny-llama", "tiny-qwen2", "tiny-gpt2", "tiny-gpt-neox", "tiny-gemma3"]
 IDS = jnp.array(PROMPT_IDS)
 
 # Float32 limits on how far we may stray from PEFT or Transformers: the larger of FLOAT32_FLOOR
