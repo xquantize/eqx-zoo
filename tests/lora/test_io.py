@@ -4,7 +4,8 @@ Every case has random, non-zero A and B (and `lora_B` biases where the option as
 that a wrong name, scaling or transposition changes the output. Tolerances come from measurement:
 over 10 seeds, 4 models and 4 options (160 adapters) the largest disagreements were
 
-- logits, PEFT's adapter loaded here: 2.1e-6 of the largest logit (median 4.3e-7);
+- logits, PEFT's adapter loaded here: 2.1e-6 of the largest logit (median 4.3e-7; 9.3e-6 for
+  tiny-gemma3, whose float32 noise is higher, hence the yardstick below);
 - logits, our adapter loaded by PEFT: 1.4e-6 (median 4.1e-7);
 - gradients of the adapter weights against PyTorch's: 1.1e-5 relative to the parameter's
   gradient norm, with the limit of 1e-4 that `support/gradients.py` sets for all gradients.
@@ -23,7 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from safetensors import safe_open
-from support.gradients import check_gradients
+from support.gradients import LIMIT, check_gradients
 from support.tiny import PROMPT_IDS
 
 pytest.importorskip("peft")
@@ -32,7 +33,15 @@ import torch  # noqa: E402
 
 from eqx_zoo.lora import add_adapter, load_adapter, save_adapter, trainable  # noqa: E402
 from eqx_zoo.lora.adapt import adapter_layers  # noqa: E402
-from lora.helpers import IDS, MODELS, adapted, load, randomise  # noqa: E402
+from lora.helpers import (  # noqa: E402
+    IDS,
+    MODELS,
+    adapted,
+    float32_limit,
+    load,
+    loss,
+    randomise,
+)
 from lora.peft_adapters import (  # noqa: E402
     OPTIONS,
     hf_model,
@@ -41,8 +50,14 @@ from lora.peft_adapters import (  # noqa: E402
     relative_error,
 )
 
-# Largest logit difference from PEFT, relative to the largest logit.
-LOGITS_TOLERANCE = 1e-5
+# Largest logit difference from PEFT, relative to the largest logit, may be at most
+# `float32_limit(yardstick)`: max(1e-5, 15 x the model's own error without an adapter). A fixed
+# 1e-5 fails on tiny-gemma3 with the oldest dependencies (1.01e-5 loading our adapter in PEFT;
+# 9.3e-6 loading PEFT's here), because its float32 base model alone is 2.1e-6 from Transformers'
+# where the others' are 2.9e-7 to 4.7e-7. Relative to that yardstick the errors are at most 9.13
+# (tiny-qwen2, oldest dependencies), 5.2 (qwen2, newest) and 4.85 (tiny-gemma3), so 15 leaves
+# 1.6x headroom. A wrong scaling, name or transposition changes the logits by at least 0.07
+# (over 2,000x the limit on tiny-gemma3; see `float32_limit`).
 
 CASES = [
     pytest.param(name, options, id=f"{name}-{option}")
@@ -74,7 +89,7 @@ def llama_adapter(checkpoint, tmp_path_factory):
 
 
 @pytest.mark.parametrize(("name", "options"), CASES)
-def test_loads_an_adapter_saved_by_peft(checkpoint, tmp_path, name, options):
+def test_loads_an_adapter_saved_by_peft(checkpoint, yardstick, tmp_path, name, options):
     reference = make_peft_adapter(checkpoint, name, options)
     reference.save_pretrained(tmp_path)
     base = load(checkpoint, name)
@@ -83,7 +98,7 @@ def test_loads_an_adapter_saved_by_peft(checkpoint, tmp_path, name, options):
     expected = peft_logits(reference)
     base_error = relative_error(base(IDS)[0], expected)
     assert base_error > 1e-2, "the adapter must change the output, or this test shows nothing"
-    assert relative_error(model(IDS)[0], expected) <= LOGITS_TOLERANCE
+    assert relative_error(model(IDS)[0], expected) <= float32_limit(yardstick(name))
     wrapped = {
         n.removeprefix("base_model.model.")
         for n, m in reference.named_modules()
@@ -93,7 +108,7 @@ def test_loads_an_adapter_saved_by_peft(checkpoint, tmp_path, name, options):
 
 
 @pytest.mark.parametrize(("name", "options"), CASES)
-def test_peft_loads_an_adapter_saved_here(checkpoint, tmp_path, name, options):
+def test_peft_loads_an_adapter_saved_here(checkpoint, yardstick, tmp_path, name, options):
     model = randomise(adapted(checkpoint, name, **options)[1])
     save_adapter(model, tmp_path)
 
@@ -111,7 +126,8 @@ def test_peft_loads_an_adapter_saved_here(checkpoint, tmp_path, name, options):
     assert not [k for k in result.missing_keys if "lora_" in k]
     assert not result.unexpected_keys
 
-    assert relative_error(model(IDS)[0], peft_logits(reference.eval())) <= LOGITS_TOLERANCE
+    got, expected = model(IDS)[0], peft_logits(reference.eval())
+    assert relative_error(got, expected) <= float32_limit(yardstick(name))
 
 
 @pytest.mark.parametrize(("name", "options"), CASES)
@@ -132,14 +148,8 @@ def test_save_then_load_is_exact(checkpoint, tmp_path, name, options):
     assert np.array_equal(np.asarray(model(IDS)[0]), np.asarray(again(IDS)[0]))
 
 
-def loss(model):
-    """Mean next-token cross-entropy, as transformers computes it with labels=ids."""
-    logp = jax.nn.log_softmax(model(IDS)[0][:-1].astype(jnp.float32), axis=-1)
-    return -jnp.mean(jnp.take_along_axis(logp, IDS[1:, None], axis=-1))
-
-
 @pytest.mark.parametrize(("name", "options"), CASES)
-def test_adapter_gradients_match_peft(checkpoint, tmp_path, name, options):
+def test_adapter_gradients_match_peft(checkpoint, gradient_yardstick, tmp_path, name, options):
     reference = make_peft_adapter(checkpoint, name, options)
     reference.save_pretrained(tmp_path)
     model = load_adapter(load(checkpoint, name), tmp_path)
@@ -161,7 +171,12 @@ def test_adapter_gradients_match_peft(checkpoint, tmp_path, name, options):
     }
     # PEFT names the bias `lora_B.bias`, which the line above spells `lora_B_bias.bias`.
     ours = {k.replace("lora_B_bias.bias", "lora_B.bias"): v for k, v in ours.items()}
-    check_gradients(f"{name}-{options}", ours, expected)
+    # Gradient noise is model-specific too (tiny-gemma3's base gradients are 1.6e-5 from
+    # PyTorch's, the others' 5e-7 to 1.5e-6; see `float32_limit`), so the limit of
+    # `support/gradients.py` is raised to 15 x that yardstick where it is larger: the adapter's
+    # gradients were at most 7.4x the yardstick (1.2e-4 for tiny-gemma3, over the fixed 1e-4).
+    limit = float32_limit(gradient_yardstick(name), floor=LIMIT)
+    check_gradients(f"{name}-{options}", ours, expected, limit)
 
 
 # --- what the saved files contain ---
